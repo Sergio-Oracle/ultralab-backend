@@ -6,7 +6,8 @@ Services de la plateforme SPATIAL AI (Université Numérique Cheikh Hamidou Kane
 
 ## État
 
-Squelette uniquement. Le backend démarre en phase 2 (après validation de la perception en phase 0 et du moteur gestuel en phase 1).
+- **`services/gateway` : service de comptes en service sur l'aperçu** (e-mail + mot de passe). Python standard, aucune dépendance : mots de passe hachés avec scrypt, sessions par cookie HttpOnly / Secure / SameSite=Lax (seule l'empreinte du jeton est stockée), freinage des essais de connexion répétés (5 échecs en 15 minutes par e-mail et par adresse, réglable), aucun e-mail envoyé. Tests : `cd services/gateway && python3 -m unittest`. Réglages (variables d'environnement) : `GATEWAY_MIN_PASSWORD` (8), `GATEWAY_SESSION_DAYS` (14), `GATEWAY_MAX_FAILURES` (5), `GATEWAY_FAILURE_WINDOW_S` (900). Service systemd : `infra/spatial-ai-gateway.service`. API : `POST /api/auth/register|login|logout`, `GET /api/auth/me`.
+- Le reste du backend démarre en phase 2 (après validation de la perception en phase 0 et du moteur gestuel en phase 1).
 
 ## Prévu
 
