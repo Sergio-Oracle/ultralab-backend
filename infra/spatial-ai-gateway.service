@@ -1,5 +1,5 @@
 [Unit]
-Description=SPATIAL AI - service de comptes (passerelle d'authentification)
+Description=UltraLab - service de comptes (passerelle d'authentification)
 After=network.target
 
 [Service]

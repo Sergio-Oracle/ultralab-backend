@@ -1,4 +1,4 @@
-"""SPATIAL AI : service de comptes (passerelle d'authentification).
+"""UltraLab : service de comptes (passerelle d'authentification).
 
 Python standard uniquement (sqlite3, hashlib.scrypt, http.server) : aucune dépendance à installer.
 Écoute sur 127.0.0.1 : seul le serveur web frontal l'appelle (même origine, /api/auth/*).

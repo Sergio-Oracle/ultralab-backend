@@ -1,6 +1,6 @@
-# SPATIAL AI — backend
+# UltraLab — backend
 
-Services de la plateforme SPATIAL AI (Université Numérique Cheikh Hamidou Kane). Dépôt compagnon : `spatial-ai-frontend`.
+Services de la plateforme UltraLab (Université Numérique Cheikh Hamidou Kane). Dépôt compagnon : `ultralab-frontend`.
 
 **Licence : [MIT](LICENSE)** — logiciel libre : chacun peut utiliser, modifier et redistribuer ce code, y compris commercialement.
 
