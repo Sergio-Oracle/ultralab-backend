@@ -25,7 +25,7 @@ import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-COOKIE = "spatial_session"
+COOKIE = "ultralab_session"
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 
 
@@ -127,7 +127,7 @@ class Store:
 
 def make_handler(store: Store, secure_cookie: bool = True):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "spatial-gateway"
+        server_version = "ultralab-gateway"
         sys_version = ""
 
         def log_message(self, fmt, *args):  # pas de journal d'adresses ni d'e-mails
@@ -222,7 +222,7 @@ def make_handler(store: Store, secure_cookie: bool = True):
 
 
 def main() -> None:
-    path = os.environ.get("GATEWAY_DB", "/var/lib/spatial-ai-gateway/gateway.db")
+    path = os.environ.get("GATEWAY_DB", "/var/lib/ultralab-gateway/gateway.db")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     port = env_int("GATEWAY_PORT", 8090)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(Store(path)))

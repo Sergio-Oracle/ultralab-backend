@@ -5,11 +5,11 @@ After=network.target
 [Service]
 User=nobody
 Group=nogroup
-WorkingDirectory=/srv/spatial-ai-gateway
-Environment=GATEWAY_PORT=8090 GATEWAY_DB=/var/lib/spatial-ai-gateway/gateway.db
-ExecStart=/usr/bin/python3 /srv/spatial-ai-gateway/gateway.py
+WorkingDirectory=/srv/ultralab-gateway
+Environment=GATEWAY_PORT=8090 GATEWAY_DB=/var/lib/ultralab-gateway/gateway.db
+ExecStart=/usr/bin/python3 /srv/ultralab-gateway/gateway.py
 Restart=on-failure
-StateDirectory=spatial-ai-gateway
+StateDirectory=ultralab-gateway
 StateDirectoryMode=0700
 NoNewPrivileges=true
 ProtectSystem=strict
