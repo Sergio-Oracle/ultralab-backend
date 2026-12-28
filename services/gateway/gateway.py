@@ -21,6 +21,8 @@ import json
 import os
 import re
 import secrets
+import select
+import socket
 import sqlite3
 import threading
 import time
@@ -29,9 +31,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import classes
+import rooms
 
 COOKIE = "ultralab_session"
 CLASS_PREFIXES = ("/api/classes", "/api/assignments", "/api/submissions")
+ROOM_RE = re.compile(r"^/api/rooms/(\d+)/(events|state|send)$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 
 
@@ -133,7 +137,9 @@ class Store:
             self.db.executemany("DELETE FROM failures WHERE key=?", [(k,) for k in keys])
 
 
-def make_handler(store: Store, secure_cookie: bool = True):
+def make_handler(store: Store, secure_cookie: bool = True, hub: rooms.Hub | None = None):
+    hub = hub or rooms.Hub()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "ultralab-gateway"
         sys_version = ""
@@ -210,6 +216,65 @@ def make_handler(store: Store, secure_cookie: bool = True):
                 return
             self.send(status, out)
 
+        # -- salle de TP partagée
+        def rooms_route(self, method: str) -> None:
+            m = ROOM_RE.match(urlsplit(self.path).path)
+            if not m or (m.group(2) == "events") != (method == "GET"):
+                return self.send(404, {"error": "Introuvable"})
+            t = self.token()
+            u = store.user_of(t) if t else None
+            if not u:
+                return self.send(401, {"error": "Non connecté"})
+            cid = int(m.group(1))
+            role = store.classes.role(cid, u[0])
+            if not role:
+                return self.send(404, {"error": "Classe introuvable"})
+            room = hub.room(cid)
+            try:
+                if m.group(2) == "events":
+                    return self.stream(room, u, role)
+                body = self.json_body(8192)
+                if body is None:
+                    return self.send(400, {"error": "Requête invalide"})
+                if m.group(2) == "state":
+                    if role != "student":
+                        return self.send(403, {"error": "Réservé aux étudiants"})
+                    room.post_state(u[0], u[2], body, time.time())
+                else:
+                    room.send(u[0], u[2], role, body)
+                self.send(200, {"ok": True})
+            except rooms.Bad as e:
+                self.send(e.status, {"error": e.msg})
+
+        def stream(self, room, u, role: str) -> None:
+            sub = room.subscribe(u[0], u[2], role)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                self.wfile.flush()
+                idle = 0
+                while True:
+                    try:
+                        chunk = "data: " + json.dumps(sub.q.get(timeout=1), ensure_ascii=False) + "\n\n"
+                        idle = 0
+                    except rooms.queue.Empty:
+                        # départ du client : le socket devient lisible et ne renvoie rien
+                        if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                            break
+                        idle += 1
+                        if idle < 10:
+                            continue
+                        idle, chunk = 0, ": ping\n\n"
+                    self.wfile.write(chunk.encode())
+                    self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                room.unsubscribe(sub)
+
         def do_PUT(self):
             self.classes_route("PUT") if self.path.startswith(CLASS_PREFIXES) else self.send(404, {"error": "Introuvable"})
 
@@ -221,6 +286,8 @@ def make_handler(store: Store, secure_cookie: bool = True):
 
         # -- routes
         def do_GET(self):
+            if self.path.startswith("/api/rooms/"):
+                return self.rooms_route("GET")
             if self.path.startswith(CLASS_PREFIXES):
                 return self.classes_route("GET")
             if self.path != "/api/auth/me":
@@ -232,6 +299,8 @@ def make_handler(store: Store, secure_cookie: bool = True):
             self.send(200, {"user": {"id": u[0], "email": u[1], "name": u[2]}})
 
         def do_POST(self):
+            if self.path.startswith("/api/rooms/"):
+                return self.rooms_route("POST")
             if self.path.startswith(CLASS_PREFIXES):
                 return self.classes_route("POST")
             if self.path == "/api/auth/logout":
