@@ -8,6 +8,8 @@ Python standard uniquement (sqlite3, hashlib.scrypt, http.server) : aucune dépe
   POST /api/auth/logout                              ferme la session
   GET  /api/auth/me                                  {user: {...}} ou 401
 
+Classes virtuelles, devoirs, rendus et notes : voir classes.py (/api/classes, /api/assignments, /api/submissions).
+
 Mots de passe : scrypt avec sel aléatoire. Sessions : jeton aléatoire de 256 bits, seule son empreinte SHA-256 est stockée ;
 cookie HttpOnly, Secure, SameSite=Lax. Aucun e-mail n'est envoyé.
 """
@@ -24,8 +26,12 @@ import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import classes
 
 COOKIE = "ultralab_session"
+CLASS_PREFIXES = ("/api/classes", "/api/assignments", "/api/submissions")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 
 
@@ -62,6 +68,7 @@ class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.lock = threading.Lock()
+        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(
             """
             PRAGMA journal_mode=WAL;
@@ -75,6 +82,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS failures_key ON failures(key, at);
             """
         )
+        self.classes = classes.ClassStore(self.db, self.lock)
 
     def create_user(self, email: str, name: str, password: str) -> int | None:
         with self.lock:
@@ -159,20 +167,62 @@ def make_handler(store: Store, secure_cookie: bool = True):
             c = SimpleCookie(self.headers.get("Cookie", ""))
             return c[COOKIE].value if COOKIE in c else None
 
-        def json_body(self) -> dict | None:
+        def json_body(self, limit: int = 4096) -> dict | None:
             if not (self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"):
                 return None
             try:
                 n = int(self.headers.get("Content-Length", "0"))
-                if not 0 < n <= 4096:
+                if not 0 < n <= limit:
                     return None
                 obj = json.loads(self.rfile.read(n))
                 return obj if isinstance(obj, dict) else None
             except (ValueError, json.JSONDecodeError):
                 return None
 
+        # -- classes, devoirs, rendus
+        def classes_route(self, method: str) -> None:
+            t = self.token()
+            u = store.user_of(t) if t else None
+            if not u:
+                return self.send(401, {"error": "Non connecté"})
+            body = None
+            if method in ("POST", "PUT", "PATCH"):
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if n == 0:
+                    body = {}
+                else:
+                    body = self.json_body(classes.MAX_PAYLOAD)
+                    if body is None:
+                        return self.send(400, {"error": "Requête invalide"})
+            try:
+                status, out = classes.route(store.classes, method, urlsplit(self.path).path, u[0], body)
+            except classes.Err as e:
+                return self.send(e.status, {"error": e.msg})
+            if isinstance(out, tuple):
+                data = out[1].encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="notes.csv"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send(status, out)
+
+        def do_PUT(self):
+            self.classes_route("PUT") if self.path.startswith(CLASS_PREFIXES) else self.send(404, {"error": "Introuvable"})
+
+        def do_PATCH(self):
+            self.classes_route("PATCH") if self.path.startswith(CLASS_PREFIXES) else self.send(404, {"error": "Introuvable"})
+
+        def do_DELETE(self):
+            self.classes_route("DELETE") if self.path.startswith(CLASS_PREFIXES) else self.send(404, {"error": "Introuvable"})
+
         # -- routes
         def do_GET(self):
+            if self.path.startswith(CLASS_PREFIXES):
+                return self.classes_route("GET")
             if self.path != "/api/auth/me":
                 return self.send(404, {"error": "Introuvable"})
             t = self.token()
@@ -182,6 +232,8 @@ def make_handler(store: Store, secure_cookie: bool = True):
             self.send(200, {"user": {"id": u[0], "email": u[1], "name": u[2]}})
 
         def do_POST(self):
+            if self.path.startswith(CLASS_PREFIXES):
+                return self.classes_route("POST")
             if self.path == "/api/auth/logout":
                 t = self.token()
                 if t:
