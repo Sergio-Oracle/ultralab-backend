@@ -90,6 +90,7 @@ def valid_rubric(raw) -> list:
 class ClassStore:
     def __init__(self, db: sqlite3.Connection, lock: threading.Lock):
         self.db, self.lock = db, lock
+        self.listeners: list = []  # fonctions (événement, id du rendu, instant) : « started », « submitted », « graded »
         with lock:
             db.executescript(
                 """
@@ -144,6 +145,13 @@ class ClassStore:
         return self.q1(
             "SELECT id,class_id,title,equipment,mode,instructions,steps,rubric,help_penalty,due,duration_min,published,created FROM assignments WHERE id=?", (aid,)
         )
+
+    def emit(self, kind: str, sub_id: int, now: int) -> None:
+        for f in self.listeners:
+            try:
+                f(kind, sub_id, now)
+            except Exception:  # un service branché (LMS, LRS) ne doit jamais empêcher de rendre ou de noter
+                pass
 
     def new_code(self) -> str:
         while True:
@@ -283,8 +291,10 @@ def route(st: ClassStore, method: str, path: str, uid: int, body: dict | None, n
             raise Err(404, "Devoir introuvable")
         if a[9] and now > a[9] + GRACE_S and not st.q1("SELECT 1 FROM submissions WHERE assignment_id=? AND user_id=?", (aid, uid)):
             raise Err(403, "L'échéance est dépassée")
-        st.run("INSERT OR IGNORE INTO submissions(assignment_id,user_id,started,updated) VALUES(?,?,?,?)", (aid, uid, now, now))
+        fresh = st.run("INSERT OR IGNORE INTO submissions(assignment_id,user_id,started,updated) VALUES(?,?,?,?)", (aid, uid, now, now)).rowcount
         s = st.q1(f"SELECT {SUB_COLS} FROM submissions WHERE assignment_id=? AND user_id=?", (aid, uid))
+        if fresh:
+            st.emit("started", s[0], now)
         return 200, {"submission": s_json(s), "now": now}
     m = re.fullmatch(r"/api/assignments/(\d+)/submission", path)
     if m and method == "PUT":
@@ -318,6 +328,8 @@ def route(st: ClassStore, method: str, path: str, uid: int, body: dict | None, n
             (json.dumps(notebook, ensure_ascii=False), json.dumps(log, ensure_ascii=False), answer, help_used, now if submit else None, late, now, s[0]),
         )
         s = st.q1(f"SELECT {SUB_COLS} FROM submissions WHERE id=?", (s[0],))
+        if submit:
+            st.emit("submitted", s[0], now)
         return 200, {"submission": s_json(s, False), "now": now}
     m = re.fullmatch(r"/api/assignments/(\d+)/(submissions|export\.csv)", path)
     if m and method == "GET":
@@ -376,6 +388,7 @@ def route(st: ClassStore, method: str, path: str, uid: int, body: dict | None, n
         penalty = round(a[8] * s[9], 4)  # points retirés par aide : fixés par l'enseignant pour ce devoir
         grade = max(0.0, round(sum(vals) - penalty, 4))
         st.run("UPDATE submissions SET scores=?,penalty=?,grade=?,comment=?,graded_at=? WHERE id=?", (json.dumps(vals), penalty, grade, clean(b.get("comment"), 2000), now, s[0]))
+        st.emit("graded", s[0], now)
         return 200, {"grade": grade, "penalty": penalty, "max": sum(c["points"] for c in rubric)}
     raise Err(404, "Introuvable")
 

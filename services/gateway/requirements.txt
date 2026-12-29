@@ -1,0 +1,3 @@
+# Seule dépendance de la passerelle, et seulement pour LTI 1.3 (signatures RS256). Sans elle, comptes/classes/salles fonctionnent
+# et les routes /lti/* répondent 503.
+cryptography>=42,<48

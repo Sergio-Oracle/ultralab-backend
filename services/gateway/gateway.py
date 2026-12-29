@@ -9,6 +9,7 @@ Python standard uniquement (sqlite3, hashlib.scrypt, http.server) : aucune dépe
   GET  /api/auth/me                                  {user: {...}} ou 401
 
 Classes virtuelles, devoirs, rendus et notes : voir classes.py (/api/classes, /api/assignments, /api/submissions).
+LTI 1.3 (LMS : Moodle, Canvas…) : voir lti.py (/lti/*). Énoncés xAPI : voir xapi.py (/api/assignments/<id>/xapi.json).
 
 Mots de passe : scrypt avec sel aléatoire. Sessions : jeton aléatoire de 256 bits, seule son empreinte SHA-256 est stockée ;
 cookie HttpOnly, Secure, SameSite=Lax. Aucun e-mail n'est envoyé.
@@ -28,13 +29,16 @@ import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import classes
+import lti
 import rooms
+import xapi
 
 COOKIE = "ultralab_session"
 CLASS_PREFIXES = ("/api/classes", "/api/assignments", "/api/submissions")
+XAPI_RE = re.compile(r"^/api/assignments/(\d+)/xapi\.json$")
 ROOM_RE = re.compile(r"^/api/rooms/(\d+)/(events|state|send)$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 
@@ -53,6 +57,11 @@ MAX_FAILURES = env_int("GATEWAY_MAX_FAILURES", 5)  # échecs de connexion tolér
 FAILURE_WINDOW = env_int("GATEWAY_FAILURE_WINDOW_S", 900)  # …sur cette durée (secondes), par e-mail et par adresse
 
 
+# Derrière un relais (conteneur nginx) : l'adresse du client est lue dans X-Forwarded-For, que le relais réécrit lui-même.
+# À n'activer que si la passerelle n'est joignable QUE par ce relais (réseau interne).
+TRUST_PROXY = os.environ.get("GATEWAY_TRUST_PROXY") == "1"
+
+
 def hash_password(password: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
     dk = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -69,7 +78,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, config: "lti.Config | None" = None):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.lock = threading.Lock()
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -87,6 +96,8 @@ class Store:
             """
         )
         self.classes = classes.ClassStore(self.db, self.lock)
+        self.lti = lti.Lti(self.db, self.lock, self.classes, config or lti.Config.from_env(path))
+        self.classes.listeners.append(self.lti.on_event)
 
     def create_user(self, email: str, name: str, password: str) -> int | None:
         with self.lock:
@@ -151,7 +162,7 @@ def make_handler(store: Store, secure_cookie: bool = True, hub: rooms.Hub | None
         def client_ip(self) -> str:
             peer = self.client_address[0]
             fwd = self.headers.get("X-Forwarded-For", "")
-            return fwd.split(",")[0].strip() if peer == "127.0.0.1" and fwd else peer
+            return fwd.split(",")[0].strip() if (peer == "127.0.0.1" or TRUST_PROXY) and fwd else peer
 
         def send(self, status: int, body: dict, cookie: str | None = None) -> None:
             data = json.dumps(body, ensure_ascii=False).encode()
@@ -215,6 +226,74 @@ def make_handler(store: Store, secure_cookie: bool = True, hub: rooms.Hub | None
                 self.wfile.write(data)
                 return
             self.send(status, out)
+
+        # -- LTI 1.3
+        def read_form(self, limit: int = 65536) -> dict | None:
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
+                return None
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None
+            if not 0 < n <= limit:
+                return None
+            return {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}
+
+        def send_html(self, status: int, body: str, cookie: str | None = None, location: str | None = None, nonce: str | None = None) -> None:
+            data = body.encode()
+            csp = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'" + (f"; script-src 'nonce-{nonce}'; form-action *" if nonce else "; form-action 'self'")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", csp)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if location:
+                self.send_header("Location", location)
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def lti_route(self, method: str) -> None:
+            path = urlsplit(self.path).path
+            try:
+                if path == "/lti/jwks.json" and method == "GET":
+                    return self.send(200, store.lti.jwks())
+                if path == "/lti/config.json" and method == "GET":
+                    return self.send(200, store.lti.config_json())
+                if path == "/lti/login":
+                    params = dict((k, v[0]) for k, v in parse_qs(urlsplit(self.path).query).items()) if method == "GET" else self.read_form()
+                    if params is None:
+                        return self.send_html(400, lti.err_page("Requête invalide"))
+                    r = store.lti.login(params)
+                elif path in ("/lti/launch", "/lti/select") and method == "POST":
+                    form = self.read_form()
+                    if form is None:
+                        return self.send_html(400, lti.err_page("Requête invalide"))
+                    r = store.lti.launch(form) if path == "/lti/launch" else store.lti.select(form)
+                else:
+                    return self.send(404, {"error": "Introuvable"})
+            except lti.LtiError as e:
+                return self.send_html(e.status, lti.err_page(e.msg))
+            except (ValueError, KeyError, json.JSONDecodeError):
+                return self.send_html(400, lti.err_page("Requête LTI invalide"))
+            except OSError:
+                return self.send_html(502, lti.err_page("La plateforme ne répond pas"))
+            cookie = self.session_cookie(store.open_session(r.user_id), SESSION_DAYS * 86400) if r.user_id else None
+            self.send_html(r.status, r.body, cookie, r.location, r.nonce)
+
+        def xapi_route(self) -> None:
+            m = XAPI_RE.match(urlsplit(self.path).path)
+            t = self.token()
+            u = store.user_of(t) if t else None
+            if not u:
+                return self.send(401, {"error": "Non connecté"})
+            a = store.classes.assignment_row(int(m.group(1)))
+            if not a or store.classes.role(a[1], u[0]) != "teacher":
+                return self.send(404, {"error": "Devoir introuvable"})
+            self.send(200, {"statements": xapi.export(store.lti.cfg.public_url, store.classes, a[0])})
 
         # -- salle de TP partagée
         def rooms_route(self, method: str) -> None:
@@ -286,6 +365,10 @@ def make_handler(store: Store, secure_cookie: bool = True, hub: rooms.Hub | None
 
         # -- routes
         def do_GET(self):
+            if self.path.startswith("/lti/"):
+                return self.lti_route("GET")
+            if XAPI_RE.match(urlsplit(self.path).path):
+                return self.xapi_route()
             if self.path.startswith("/api/rooms/"):
                 return self.rooms_route("GET")
             if self.path.startswith(CLASS_PREFIXES):
@@ -299,6 +382,8 @@ def make_handler(store: Store, secure_cookie: bool = True, hub: rooms.Hub | None
             self.send(200, {"user": {"id": u[0], "email": u[1], "name": u[2]}})
 
         def do_POST(self):
+            if self.path.startswith("/lti/"):
+                return self.lti_route("POST")
             if self.path.startswith("/api/rooms/"):
                 return self.rooms_route("POST")
             if self.path.startswith(CLASS_PREFIXES):
@@ -346,8 +431,19 @@ def main() -> None:
     path = os.environ.get("GATEWAY_DB", "/var/lib/ultralab-gateway/gateway.db")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     port = env_int("GATEWAY_PORT", 8090)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(Store(path)))
-    server.serve_forever()
+    store = Store(path)
+
+    def outbox_worker():  # notes vers le LMS et énoncés xAPI : envoyés ici, avec reprises ; jamais sur le chemin d'une requête
+        while True:
+            try:
+                store.lti.process_outbox()
+            except Exception:
+                pass
+            time.sleep(5)
+
+    threading.Thread(target=outbox_worker, daemon=True).start()
+    # 127.0.0.1 par défaut ; en conteneur : GATEWAY_HOST=0.0.0.0, sur un réseau interne que seul le relais web rejoint
+    ThreadingHTTPServer((os.environ.get("GATEWAY_HOST", "127.0.0.1"), port), make_handler(store)).serve_forever()
 
 
 if __name__ == "__main__":

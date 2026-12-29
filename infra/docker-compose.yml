@@ -1,0 +1,45 @@
+# UltraLab en conteneurs. Rien de secret ici : valeurs dans infra/.env (hors dépôt, voir .env.example), certificats dans infra/certs/.
+#
+#   cd infra && cp .env.example .env && (éditer .env) && docker compose up -d --build
+#
+# Réseaux :
+#   public  : seul `web` y est publié (port 8443) ;
+#   interne : `web` ↔ `gateway`, sans accès à Internet (internal: true) ;
+#   sortie  : uniquement `gateway`, pour joindre le LMS (clés, jetons, notes) et un éventuel LRS.
+# Données : volume `gateway-data` (base SQLite + clé RSA de l'outil LTI, fichier 0600) → à sauvegarder.
+services:
+  gateway:
+    build: ../services/gateway
+    restart: unless-stopped
+    environment:
+      GATEWAY_PUBLIC_URL: ${PUBLIC_URL:?adresse publique, ex. https://labo.exemple.sn}
+      XAPI_ENDPOINT: ${XAPI_ENDPOINT:-}
+      XAPI_USER: ${XAPI_USER:-}
+      XAPI_PASS: ${XAPI_PASS:-}
+      XAPI_INCLUDE_NAMES: ${XAPI_INCLUDE_NAMES:-0}
+    volumes: [gateway-data:/data]
+    networks: [interne, sortie]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+  web:
+    # Le site statique est construit depuis le dépôt compagnon `ultralab-frontend`, cloné à côté de celui-ci.
+    build: ${FRONTEND_DIR:-../../ultralab-frontend}
+    restart: unless-stopped
+    depends_on: [gateway]
+    ports: ["${PUBLIC_PORT:-8443}:8443"]
+    volumes: ["./certs:/certs:ro"]   # fullchain.pem et privkey.pem (la caméra exige HTTPS)
+    networks: [public, interne]
+    read_only: true
+    tmpfs: [/var/cache/nginx, /var/run, /tmp]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+networks:
+  public: {}
+  interne: { internal: true }
+  sortie: {}
+volumes:
+  gateway-data: {}
